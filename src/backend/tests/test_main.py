@@ -67,6 +67,14 @@ async def test_root(client: AsyncClient):
 
 
 @pytest.mark.asyncio
+async def test_health(client: AsyncClient):
+    """Test the health endpoint."""
+    response = await client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
+
+
+@pytest.mark.asyncio
 async def test_create_session(client: AsyncClient):
     """Test creating a new study session."""
     session_data = {"minutes": 30, "tag": "AWS"}
