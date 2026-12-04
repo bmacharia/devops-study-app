@@ -2,17 +2,16 @@ import csv
 import os
 from unittest import mock
 
-import pytest
-import pytest_asyncio
-from httpx import AsyncClient
-
 # Import the storage module itself
 import backend.storage as storage_module
+import pytest
+import pytest_asyncio
 
 # Import the FastAPI app and models from the proper package path
 from backend.main import app
 from backend.models import StudySessionCreate
 from backend.storage import save_session
+from httpx import AsyncClient
 
 # Define the path for a temporary test data file using relative paths
 TEST_DATA_FILE = os.path.join(os.path.dirname(__file__), "test_sessions.csv")
@@ -64,6 +63,14 @@ async def test_root(client: AsyncClient):
     response = await client.get("/")
     assert response.status_code == 200
     assert response.json() == {"message": "DevOps Study Tracker API"}
+
+
+@pytest.mark.asyncio
+async def test_health(client: AsyncClient):
+    """Test the health endpoint."""
+    response = await client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "healthy"}
 
 
 @pytest.mark.asyncio
