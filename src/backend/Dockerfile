@@ -20,6 +20,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.13-alpine
 
+# Apply availble operating system security updates
+RUN apk upgrade --no-cache
+
 # Remove unused package-management tooling from the runtime image.
 RUN python -m pip uninstall --yes pip \
   && python -c "import importlib.util; assert importlib.util.find_spec('pip') is None"
