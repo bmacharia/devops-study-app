@@ -19,3 +19,7 @@ data/
 # Local environment files
 .env
 .env.*
+
+# Exclude build configuration from application layers
+Dockerfile
+.dockerignore
