@@ -1,6 +1,7 @@
-FROM python:3.13-alpine AS builder
+FROM python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56 AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 /uv /uvx /bin/
+
 
 # Change the working directory to the `app` directory
 WORKDIR /app
@@ -18,7 +19,7 @@ COPY . /app
 RUN --mount=type=cache,target=/root/.cache/uv \
   uv sync --locked --no-dev --no-editable
 
-FROM python:3.13-alpine
+FROM python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
 
 # Apply availble operating system security updates
 RUN apk upgrade --no-cache
@@ -33,7 +34,15 @@ RUN python -m pip uninstall --yes pip \
 RUN addgroup -S -g 1000 app && adduser -S -u 1000 -G app app
 
 # Copy the environment, but not the source code
-COPY --from=builder --chown=app:app /app/.venv /app/.venv
+COPY --from=builder --chown=root:root /app/.venv /app/.venv
+
+#Create a dedicated writable application directory
+RUN mkdir -p /var/lib/study-app/data \
+    && chown app:app /var/lib/study-app/data \
+    && chmod 750 /var/lib/study-app/data
+
+# Configure the application data location
+ENV DATA_DIR=/var/lib/study-app/data
 
 # Switch to the non-root user
 USER app
