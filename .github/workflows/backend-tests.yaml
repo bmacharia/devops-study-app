@@ -237,6 +237,12 @@ jobs:
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
+      - name: Inject controlled ARM64 failure
+        if: ${{ matrix.architecture == 'arm64' }}
+        run: |
+          echo "Intentional failure for quality gate verification"
+          exit 1
+
       - name: Collect diagnostics on failure
         if: ${{ failure() }}
         run: |
