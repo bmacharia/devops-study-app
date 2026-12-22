@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/bmacharia/devops-study-app/compare/frontend-v0.1.0...frontend-v0.1.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **frontend:** upgrade vulnerable runtime OS packages ([10a1c19](https://github.com/bmacharia/devops-study-app/commit/10a1c19837c07fa743b8baf869e82d73eb2f827f))
+
 ## 0.1.0 (2025-06-11)
 
 
