@@ -103,6 +103,123 @@ jobs:
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
+  validate_images:
+    name: Validate images (${{ matrix.architecture }})
+    needs: check_paths
+    if: ${{ needs.check_paths.outputs.should_run == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Verify runner architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          actual=$(uname -m)
+          echo "Expected architecture: $EXPECTED_MACHINE"
+          echo "Actual architecture: $actual"
+          test "$actual" = "$EXPECTED_MACHINE"
+
+      - name: Verify container tooling
+        run: |
+          docker version
+          docker compose version
+
+      - name: Build application images
+        run: |
+          docker compose --project-name study-ci build
+
+      - name: Verify image architectures
+        env:
+          EXPECTED_PLATFORM: linux/${{ matrix.architecture }}
+        run: |
+          for service in backend frontend; do
+            image="study-ci-${service}:latest"
+
+            actual=$(docker image inspect \
+              --format '{{.Os}}/{{.Architecture}}' \
+              "$image")
+
+            echo "Image: $image"
+            echo "Expected platform: $EXPECTED_PLATFORM"
+            echo "Actual platform: $actual"
+
+            test "$actual" = "$EXPECTED_PLATFORM"
+          done
+
+      - name: Start application services
+        run: |
+          docker compose --project-name study-ci \
+            up -d --no-build --pull never --wait \
+            --wait-timeout 120
+
+      - name: Verify frontend health
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            http://127.0.0.1:22111/health
+
+      - name: Submit study session
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            --data-urlencode "minutes=7" \
+            --data-urlencode "tag=ci-integration-test" \
+            http://127.0.0.1:22111/add_session
+
+      - name: Validate application data
+        run: |
+          docker compose --project-name study-ci \
+            exec -T frontend python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          url = os.environ["API_URL"] + "/stats"
+
+          with urllib.request.urlopen(url, timeout=10) as response:
+              stats = json.load(response)
+
+          print(json.dumps(stats, indent=2))
+
+          assert stats["total_sessions"] == 1
+          assert stats["total_time"] == 7
+          assert stats["time_by_tag"]["ci-integration-test"] == 7
+          assert stats["sessions_by_tag"]["ci-integration-test"] == 1
+
+          print("Application integration test passed")
+          PY
+
+      - name: Collect diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          docker compose --project-name study-ci ps -a
+          docker compose --project-name study-ci logs --no-color
+
+      - name: Clean up test environment
+        if: ${{ always() }}
+        run: |
+          docker compose --project-name study-ci down --volumes
+
+
+
   trigger_e2e:
     name: Trigger E2E Tests
     needs: test
