@@ -147,6 +147,7 @@ jobs:
           docker compose --project-name study-ci build
 
       - name: Verify image architectures
+        id: verify_images
         env:
           EXPECTED_PLATFORM: linux/${{ matrix.architecture }}
         run: |
@@ -206,6 +207,34 @@ jobs:
 
           print("Application integration test passed")
           PY
+
+      - name: Scan backend image
+        if: ${{ !cancelled() && steps.verify_images.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          scan-type: "image"
+          image-ref: "study-ci-backend:latest"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Scan frontend image
+        if: ${{ !cancelled() && steps.verify_images.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          scan-type: "image"
+          image-ref: "study-ci-frontend:latest"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
 
       - name: Collect diagnostics on failure
         if: ${{ failure() }}
