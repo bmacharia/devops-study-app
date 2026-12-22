@@ -20,6 +20,7 @@ jobs:
               - 'src/backend/**'
               - 'src/frontend/**'
               - 'kubernetes/**'
+              - 'scripts/**'
               - 'docker-compose.yaml'
               - 'compose.migration.yaml'
               - '.github/workflows/backend-tests.yaml'
@@ -247,7 +248,55 @@ jobs:
         run: |
           docker compose --project-name study-ci down --volumes
 
+  quality_gate:
+    name: CI Quality Gate
+    needs:
+      - check_paths
+      - test
+      - validate_images
+      - trigger_e2e
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
 
+    steps:
+      - name: Evaluate validation results
+        env:
+          PATH_RESULT: ${{ needs.check_paths.result }}
+          SHOULD_RUN: ${{ needs.check_paths.outputs.should_run }}
+          BACKEND_RESULT: ${{ needs.test.result }}
+          IMAGES_RESULT: ${{ needs.validate_images.result }}
+          E2E_RESULT: ${{ needs.trigger_e2e.result }}
+        run: |
+          echo "Path detection: $PATH_RESULT"
+          echo "Application validation required: $SHOULD_RUN"
+          echo "Backend tests: $BACKEND_RESULT"
+          echo "Image validation: $IMAGES_RESULT"
+          echo "Kubernetes E2E: $E2E_RESULT"
+
+          if [[ "$PATH_RESULT" != "success" ]]; then
+            echo "Change detection failed"
+            exit 1
+          fi
+
+          case "$SHOULD_RUN" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *)
+              echo "Unexpected change detection result"
+              exit 1
+              ;;
+          esac
+
+          for result in "$BACKEND_RESULT" "$IMAGES_RESULT" "$E2E_RESULT"; do
+            if [[ "$result" != "$expected" ]]; then
+              echo "CI quality gate failed"
+              exit 1
+            fi
+          done
+
+          echo "CI quality gate passed"
 
   trigger_e2e:
     name: Trigger E2E Tests
