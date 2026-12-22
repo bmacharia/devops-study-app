@@ -19,6 +19,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 FROM python:3.13-alpine@sha256:8451adc2cf05f2fb0c76ef80e3a9f9b6866b1d20137f6d39e9dc955c41cb7f56
 
+# Apply available operating system security updates
+RUN apk upgrade --no-cache
+
 # Remove package-management tooling from the runtime image.
 RUN python -m pip uninstall --yes pip \
   && python -c "import importlib.util; assert importlib.util.find_spec('pip') is None"
