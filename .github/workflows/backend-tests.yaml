@@ -9,16 +9,22 @@ jobs:
   check_paths:
     runs-on: ubuntu-latest
     outputs:
-      should_run: ${{ steps.filter.outputs.backend }}
+      should_run: ${{ steps.filter.outputs.application }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3.0.2
         id: filter
         with:
           filters: |
-            backend:
+            application:
               - 'src/backend/**'
+              - 'src/frontend/**'
+              - 'kubernetes/**'
+              - 'scripts/**'
+              - 'docker-compose.yaml'
+              - 'compose.migration.yaml'
               - '.github/workflows/backend-tests.yaml'
+              - '.github/workflows/e2e-tests.yaml'
 
   test:
     name: Test Backend
@@ -32,6 +38,15 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+
+      - name: Validate Docker Compose configurations
+        working-directory: .
+        run: |
+          docker compose config --quiet
+          docker compose \
+             -f docker-compose.yaml \
+             -f compose.migration.yaml \
+             config --quiet
 
       - name: Install UV
         uses: astral-sh/setup-uv@v6
@@ -53,12 +68,12 @@ jobs:
           DATA_DIR="$(mktemp -d)/data" uv run --locked pytest tests/ -v --cov=backend --cov-report=xml --cov-fail-under=80
 
       - name: Upload coverage report
+        if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
           name: coverage-report
           path: ./src/backend/coverage.xml
           retention-days: 7
-        if: ${{ always() }}
 
       - name: Coverage Report
         uses: irongut/CodeCoverageSummary@v1.3.0
@@ -88,6 +103,200 @@ jobs:
           ignore-unfixed: false
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
+
+  validate_images:
+    name: Validate images (${{ matrix.architecture }})
+    needs: check_paths
+    if: ${{ needs.check_paths.outputs.should_run == 'true' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Verify runner architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          actual=$(uname -m)
+          echo "Expected architecture: $EXPECTED_MACHINE"
+          echo "Actual architecture: $actual"
+          test "$actual" = "$EXPECTED_MACHINE"
+
+      - name: Verify container tooling
+        run: |
+          docker version
+          docker compose version
+
+      - name: Build application images
+        run: |
+          docker compose --project-name study-ci build
+
+      - name: Verify image architectures
+        id: verify_images
+        env:
+          EXPECTED_PLATFORM: linux/${{ matrix.architecture }}
+        run: |
+          for service in backend frontend; do
+            image="study-ci-${service}:latest"
+
+            actual=$(docker image inspect \
+              --format '{{.Os}}/{{.Architecture}}' \
+              "$image")
+
+            echo "Image: $image"
+            echo "Expected platform: $EXPECTED_PLATFORM"
+            echo "Actual platform: $actual"
+
+            test "$actual" = "$EXPECTED_PLATFORM"
+          done
+
+      - name: Start application services
+        run: |
+          docker compose --project-name study-ci \
+            up -d --no-build --pull never --wait \
+            --wait-timeout 120
+
+      - name: Verify frontend health
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            http://127.0.0.1:22111/health
+
+      - name: Submit study session
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            --data-urlencode "minutes=7" \
+            --data-urlencode "tag=ci-integration-test" \
+            http://127.0.0.1:22111/add_session
+
+      - name: Validate application data
+        run: |
+          docker compose --project-name study-ci \
+            exec -T frontend python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          url = os.environ["API_URL"] + "/stats"
+
+          with urllib.request.urlopen(url, timeout=10) as response:
+              stats = json.load(response)
+
+          print(json.dumps(stats, indent=2))
+
+          assert stats["total_sessions"] == 1
+          assert stats["total_time"] == 7
+          assert stats["time_by_tag"]["ci-integration-test"] == 7
+          assert stats["sessions_by_tag"]["ci-integration-test"] == 1
+
+          print("Application integration test passed")
+          PY
+
+      - name: Scan backend image
+        if: ${{ !cancelled() && steps.verify_images.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          scan-type: "image"
+          image-ref: "study-ci-backend:latest"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Scan frontend image
+        if: ${{ !cancelled() && steps.verify_images.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          scan-type: "image"
+          image-ref: "study-ci-frontend:latest"
+          format: "table"
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+      - name: Collect diagnostics on failure
+        if: ${{ failure() }}
+        run: |
+          docker compose --project-name study-ci ps -a
+          docker compose --project-name study-ci logs --no-color
+
+      - name: Clean up test environment
+        if: ${{ always() }}
+        run: |
+          docker compose --project-name study-ci down --volumes
+
+  quality_gate:
+    name: CI Quality Gate
+    needs:
+      - check_paths
+      - test
+      - validate_images
+      - trigger_e2e
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+
+    steps:
+      - name: Evaluate validation results
+        env:
+          PATH_RESULT: ${{ needs.check_paths.result }}
+          SHOULD_RUN: ${{ needs.check_paths.outputs.should_run }}
+          BACKEND_RESULT: ${{ needs.test.result }}
+          IMAGES_RESULT: ${{ needs.validate_images.result }}
+          E2E_RESULT: ${{ needs.trigger_e2e.result }}
+        run: |
+          echo "Path detection: $PATH_RESULT"
+          echo "Application validation required: $SHOULD_RUN"
+          echo "Backend tests: $BACKEND_RESULT"
+          echo "Image validation: $IMAGES_RESULT"
+          echo "Kubernetes E2E: $E2E_RESULT"
+
+          if [[ "$PATH_RESULT" != "success" ]]; then
+            echo "Change detection failed"
+            exit 1
+          fi
+
+          case "$SHOULD_RUN" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *)
+              echo "Unexpected change detection result"
+              exit 1
+              ;;
+          esac
+
+          for result in "$BACKEND_RESULT" "$IMAGES_RESULT" "$E2E_RESULT"; do
+            if [[ "$result" != "$expected" ]]; then
+              echo "CI quality gate failed"
+              exit 1
+            fi
+          done
+
+          echo "CI quality gate passed"
 
   trigger_e2e:
     name: Trigger E2E Tests

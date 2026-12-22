@@ -1,0 +1,4 @@
+volumes:
+  study-data:
+    external: true
+    name: study-app-data
