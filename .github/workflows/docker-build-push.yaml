@@ -218,6 +218,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
 
     outputs:
       digest: ${{ steps.publish.outputs.digest }}
@@ -245,12 +247,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Assemble and promote image
-        id: publish
+      - name: Assemble and verify image index
+        id: assemble
         env:
           IMAGE: ${{ needs.prepare.outputs.image }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
         run: |
           set -euo pipefail
 
@@ -276,6 +276,46 @@ jobs:
           verified="$IMAGE@$digest"
 
           ./scripts/verify_image_platforms "$verified"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Generate image index provenance
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.assemble.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Verify image index provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          DIGEST: ${{ steps.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          gh --version
+
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-build-push.yaml" \
+            --source-digest "$GITHUB_SHA" \
+            --source-ref "$GITHUB_REF" \
+            --predicate-type https://slsa.dev/provenance/v1
+
+      - name: Publish verified image
+        id: publish
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
+          DIGEST: ${{ steps.assemble.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          digest="$DIGEST"
+          verified="$IMAGE@$digest"
 
           docker buildx imagetools create \
             --tag "$IMAGE:$TAG" "$verified"
