@@ -3,129 +3,308 @@ name: Build and Push Docker Images
 on:
   push:
     tags:
-      - "backend*"
-      - "frontend*"
-env:
-  REGISTRY: ghcr.io
-  BACKEND_IMAGE_NAME: ${{ github.repository_owner }}/study-app-api
-  FRONTEND_IMAGE_NAME: ${{ github.repository_owner }}/study-app-web
+      - "backend-v*"
+      - "frontend-v*"
+      - "lab004-backend-*"
+      - "lab004-frontend-*"
+
+permissions:
+  contents: read
 
 jobs:
-  build-and-push-backend:
-    name: Build and Push Backend
-    runs-on: ubuntu-latest
-    # Only run for backend tags
-    if: startsWith(github.ref, 'refs/tags/backend')
+  prepare:
+    name: Identify release target
+    runs-on: ubuntu-24.04
+
+    outputs:
+      component: ${{ steps.target.outputs.component }}
+      image: ${{ steps.target.outputs.image }}
+      tag: ${{ steps.target.outputs.tag }}
+      is_release: ${{ steps.target.outputs.is_release }}
+
+    steps:
+      - name: Resolve release target
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          tag="$GITHUB_REF_NAME"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+
+          case "$tag" in
+            backend-v*|lab004-backend-*)
+              component=backend
+              image="ghcr.io/$owner/study-app-api"
+              ;;
+            frontend-v*|lab004-frontend-*)
+              component=frontend
+              image="ghcr.io/$owner/study-app-web"
+              ;;
+            *)
+              echo "ERROR: Unsupported tag: $tag" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ ! "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo "ERROR: Invalid container tag" >&2
+            exit 1
+          fi
+
+          case "$tag" in
+            lab004-*) is_release=false ;;
+            *) is_release=true ;;
+          esac
+
+          {
+            echo "component=$component"
+            echo "image=$image"
+            echo "tag=$tag"
+            echo "is_release=$is_release"
+          } >> "$GITHUB_OUTPUT"
+
+  build_candidates:
+    name: Build and validate (${{ matrix.architecture }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
 
     permissions:
       contents: read
       packages: write
 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            machine: x86_64
+            runner: ubuntu-24.04
+          - architecture: arm64
+            machine: aarch64
+            runner: ubuntu-24.04-arm
+
     steps:
-      - name: Checkout repository
+      - name: Checkout source code
         uses: actions/checkout@v4
 
-      - name: Log in to the Container registry
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify runner architecture
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
 
-      - name: Extract tag name
-        id: tag
-        run: echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+      - name: Build application images
+        run: |
+          docker compose --project-name study-ci build
 
-      - name: Build and load Backend Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./src/backend
-          load: true
-          push: false
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}
-            ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}:latest
+      - name: Verify image architectures
+        env:
+          EXPECTED_PLATFORM: linux/${{ matrix.architecture }}
+        run: |
+          for service in backend frontend; do
+            image="study-ci-${service}:latest"
+            actual=$(docker image inspect \
+              --format '{{.Os}}/{{.Architecture}}' "$image")
 
-      - name: Scan Backend image before publishing
+            echo "$image: $actual"
+            test "$actual" = "$EXPECTED_PLATFORM"
+          done
+
+      - name: Start application services
+        run: |
+          docker compose --project-name study-ci \
+            up -d --no-build --pull never --wait \
+            --wait-timeout 120
+
+      - name: Verify frontend health
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            http://127.0.0.1:22111/health
+
+      - name: Submit study session
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 15 \
+            --data-urlencode "minutes=7" \
+            --data-urlencode "tag=ci-integration-test" \
+            http://127.0.0.1:22111/add_session
+
+      - name: Validate application data
+        run: |
+          docker compose --project-name study-ci \
+            exec -T frontend python - <<'PY'
+          import json
+          import os
+          import urllib.request
+
+          url = os.environ["API_URL"] + "/stats"
+
+          with urllib.request.urlopen(url, timeout=10) as response:
+              stats = json.load(response)
+
+          assert stats["total_sessions"] == 1
+          assert stats["total_time"] == 7
+          assert stats["time_by_tag"]["ci-integration-test"] == 7
+          assert stats["sessions_by_tag"]["ci-integration-test"] == 1
+
+          print("Application integration test passed")
+          PY
+
+      - name: Scan release candidate
         uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
         with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}
+          scan-type: image
+          image-ref: study-ci-${{ needs.prepare.outputs.component }}:latest
           format: table
           exit-code: "1"
           ignore-unfixed: false
           vuln-type: "os,library"
           severity: "CRITICAL,HIGH"
 
-      - name: Publish scanned Backend image
-        run: |
-          docker push "${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}"
-          docker push "${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}:latest"
-    outputs:
-      tag: ${{ steps.tag.outputs.TAG }}
-      image: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE_NAME }}
+      - name: Authenticate to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-  build-and-push-frontend:
-    name: Build and Push Frontend
-    runs-on: ubuntu-latest
-    # Only run for frontend tags
-    if: startsWith(github.ref, 'refs/tags/frontend')
+      - name: Publish scanned candidate
+        env:
+          COMPONENT: ${{ needs.prepare.outputs.component }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          ARCH: ${{ matrix.architecture }}
+        run: |
+          set -euo pipefail
+
+          candidate="$IMAGE:candidate-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+
+          docker tag "study-ci-$COMPONENT:latest" "$candidate"
+          docker push "$candidate"
+
+          digest=$(docker buildx imagetools inspect "$candidate" \
+            --format '{{json .Manifest}}' |
+            jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))')
+
+          printf '%s@%s\n' "$IMAGE" "$digest" > candidate-digest.txt
+
+          cat candidate-digest.txt
+
+      - name: Upload candidate digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-digest-${{ github.run_attempt }}-${{ matrix.architecture }}
+          path: candidate-digest.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up application services
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          docker compose --project-name study-ci \
+            down --volumes --remove-orphans
+
+  promote:
+    name: Assemble and promote verified image
+    needs: [prepare, build_candidates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     permissions:
       contents: read
       packages: write
 
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+
     steps:
-      - name: Checkout repository
+      - name: Checkout verification utility
         uses: actions/checkout@v4
 
-      - name: Log in to the Container registry
+      - name: Download AMD64 digest
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-digest-${{ github.run_attempt }}-amd64
+          path: digests/amd64
+
+      - name: Download ARM64 digest
+        uses: actions/download-artifact@v4
+        with:
+          name: candidate-digest-${{ github.run_attempt }}-arm64
+          path: digests/arm64
+
+      - name: Authenticate to GHCR
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract tag name
-        id: tag
-        run: echo "TAG=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Build and load Frontend Docker image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./src/frontend
-          load: true
-          push: false
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}
-            ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}:latest
-
-      - name: Scan Frontend image before publishing
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}
-          format: table
-          exit-code: "1"
-          ignore-unfixed: false
-          vuln-type: "os,library"
-          severity: "CRITICAL,HIGH"
-
-      - name: Publish scanned Frontend image
+      - name: Assemble and promote image
+        id: publish
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_RELEASE: ${{ needs.prepare.outputs.is_release }}
         run: |
-          docker push "${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}:${{ steps.tag.outputs.TAG }}"
-          docker push "${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}:latest"
-    outputs:
-      tag: ${{ steps.tag.outputs.TAG }}
-      image: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE_NAME }}
+          set -euo pipefail
+
+          amd64=$(cat digests/amd64/candidate-digest.txt)
+          arm64=$(cat digests/arm64/candidate-digest.txt)
+
+          for reference in "$amd64" "$arm64"; do
+            [[ "$reference" == "$IMAGE"@sha256:* ]]
+            [[ "${reference##*@sha256:}" =~ ^[a-f0-9]{64}$ ]]
+          done
+
+          test "$amd64" != "$arm64"
+
+          index="$IMAGE:index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+
+          docker buildx imagetools create \
+            --tag "$index" "$amd64" "$arm64"
+
+          digest=$(docker buildx imagetools inspect "$index" \
+            --format '{{json .Manifest}}' |
+            jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))')
+
+          verified="$IMAGE@$digest"
+
+          ./scripts/verify_image_platforms "$verified"
+
+          docker buildx imagetools create \
+            --tag "$IMAGE:$TAG" "$verified"
+
+          actual=$(docker buildx imagetools inspect "$IMAGE:$TAG" \
+            --format '{{json .Manifest}}' | jq -er '.digest')
+
+          test "$actual" = "$digest"
+
+          if [ "$IS_RELEASE" = "true" ]; then
+            docker buildx imagetools create \
+              --tag "$IMAGE:latest" "$verified"
+          fi
+
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
   trigger_gitops:
-    name: Trigger GitOps
-    needs: [build-and-push-backend, build-and-push-frontend]
-    # Run if either build job succeeded (the other one will be skipped based on the tag)
-    if: always() && (needs.build-and-push-backend.result == 'success' || needs.build-and-push-frontend.result == 'success')
+    name: Trigger GitOps promotion
+    needs: [prepare, promote]
+    if: ${{ needs.prepare.outputs.is_release == 'true' && vars.ENABLE_GITOPS_PROMOTION == 'true' }}
+
+    permissions:
+      contents: write
+
     uses: ./.github/workflows/update-gitops.yaml
+
     with:
-      tag: ${{ needs.build-and-push-backend.outputs.tag || needs.build-and-push-frontend.outputs.tag }}
-      image: ${{ needs.build-and-push-backend.outputs.image || needs.build-and-push-frontend.outputs.image }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      image: ${{ needs.prepare.outputs.image }}
 
     secrets:
       GITOPS_DEPLOY_KEY: ${{ secrets.GITOPS_DEPLOY_KEY }}
