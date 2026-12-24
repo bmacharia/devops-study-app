@@ -73,6 +73,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
+      attestations: write
 
     strategy:
       fail-fast: false
@@ -174,6 +176,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish scanned candidate
+        id: candidate
         env:
           COMPONENT: ${{ needs.prepare.outputs.component }}
           IMAGE: ${{ needs.prepare.outputs.image }}
@@ -193,6 +196,40 @@ jobs:
           printf '%s@%s\n' "$IMAGE" "$digest" > candidate-digest.txt
 
           cat candidate-digest.txt
+
+          {
+            echo "digest=$digest"
+            echo "reference=$IMAGE@$digest"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate candidate SBOM
+        env:
+          REFERENCE: ${{ steps.candidate.outputs.reference }}
+        run: |
+          set -euo pipefail
+
+          trivy image \
+            --image-src remote \
+            --format cyclonedx \
+            --output candidate-sbom.cdx.json \
+            "$REFERENCE"
+
+          test -s candidate-sbom.cdx.json
+
+          jq -e --arg reference "$REFERENCE" '
+            .bomFormat == "CycloneDX" and
+            (.components | type == "array" and length > 0) and
+            .metadata.component.name == $reference
+          ' candidate-sbom.cdx.json
+
+      - name: Attest candidate SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.prepare.outputs.image }}
+          subject-digest: ${{ steps.candidate.outputs.digest }}
+          sbom-path: candidate-sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
 
       - name: Upload candidate digest
         uses: actions/upload-artifact@v4
@@ -247,9 +284,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Assemble and verify image index
-        id: assemble
+      - name: Verify candidate SBOM attestations
+        id: verify_sboms
         env:
+          GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ needs.prepare.outputs.image }}
         run: |
           set -euo pipefail
@@ -260,9 +298,43 @@ jobs:
           for reference in "$amd64" "$arm64"; do
             [[ "$reference" == "$IMAGE"@sha256:* ]]
             [[ "${reference##*@sha256:}" =~ ^[a-f0-9]{64}$ ]]
+
+            echo "Verifying signed SBOM: $reference"
+
+            gh attestation verify "oci://$reference" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/docker-build-push.yaml" \
+              --source-digest "$GITHUB_SHA" \
+              --source-ref "$GITHUB_REF" \
+              --predicate-type https://cyclonedx.org/bom \
+              --format json |
+              jq -e --arg reference "$reference" '
+                any(.[]; .verificationResult.statement.predicate |
+                  .bomFormat == "CycloneDX" and
+                  (.components | type == "array" and length > 0) and
+                  .metadata.component.name == $reference
+                )
+              '
           done
 
           test "$amd64" != "$arm64"
+
+          {
+            echo "amd64=$amd64"
+            echo "arm64=$arm64"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Assemble and verify image index
+        id: assemble
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}
+          AMD64_REF: ${{ steps.verify_sboms.outputs.amd64 }}
+          ARM64_REF: ${{ steps.verify_sboms.outputs.arm64 }}
+        run: |
+          set -euo pipefail
+
+          amd64="$AMD64_REF"
+          arm64="$ARM64_REF"
 
           index="$IMAGE:index-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
 
