@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+[[ $# -eq 3 ]] ||
+  die "Usage: $0 <digest> <kustomization-file> <image-name>"
+
+INPUT_DIGEST=$1
+KUSTOMIZATION_FILE=$2
+IMAGE_NAME=$3
+
+[[ "$INPUT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+  die "Invalid SHA-256 image digest"
+
+[[ -n "$IMAGE_NAME" ]] ||
+  die "Image name must not be empty"
+
+[[ -f "$KUSTOMIZATION_FILE" && ! -L "$KUSTOMIZATION_FILE" ]] ||
+  die "Expected a regular Kustomization file"
+
+command -v yq >/dev/null ||
+  die "yq is required"
+
+version=$(yq --version)
+
+[[ "$version" == *"mikefarah/yq"* &&
+   "$version" == *"version v4."* ]] ||
+  die "Mike Farah yq v4 is required"
+
+match_count=$(IMAGE_NAME="$IMAGE_NAME" yq eval \
+  '[.images[] | select(.name == strenv(IMAGE_NAME))] | length' \
+  "$KUSTOMIZATION_FILE")
+
+[[ "$match_count" == "1" ]] ||
+  die "Expected exactly one image '$IMAGE_NAME', found $match_count"
+
+override=$(IMAGE_NAME="$IMAGE_NAME" yq eval -r \
+  '.images[] | select(.name == strenv(IMAGE_NAME)) | .newName // ""' \
+  "$KUSTOMIZATION_FILE")
+
+[[ -z "$override" || "$override" == "$IMAGE_NAME" ]] ||
+  die "Unexpected image name override: $override"
+
+suffix=$(IMAGE_NAME="$IMAGE_NAME" yq eval -r \
+  '.images[] | select(.name == strenv(IMAGE_NAME)) | .tagSuffix // ""' \
+  "$KUSTOMIZATION_FILE")
+
+[[ -z "$suffix" ]] ||
+  die "Unexpected image tag suffix: $suffix"
+
+temp=$(mktemp "${KUSTOMIZATION_FILE}.XXXXXX")
+trap 'rm -f -- "$temp"' EXIT
+
+cp -p -- "$KUSTOMIZATION_FILE" "$temp"
+
+IMAGE_NAME="$IMAGE_NAME" INPUT_DIGEST="$INPUT_DIGEST" \
+  yq eval -i '
+    (.images[] |
+      select(.name == strenv(IMAGE_NAME)) |
+      .digest) = strenv(INPUT_DIGEST) |
+    del(.images[] |
+        select(.name == strenv(IMAGE_NAME)) |
+        .newTag)
+  ' "$temp"
+
+actual=$(IMAGE_NAME="$IMAGE_NAME" yq eval -r \
+  '.images[] | select(.name == strenv(IMAGE_NAME)) | .digest' \
+  "$temp")
+
+has_tag=$(IMAGE_NAME="$IMAGE_NAME" yq eval -r \
+  '.images[] | select(.name == strenv(IMAGE_NAME)) | has("newTag")' \
+  "$temp")
+
+[[ "$actual" == "$INPUT_DIGEST" ]] ||
+  die "Digest verification failed"
+
+[[ "$has_tag" == "false" ]] ||
+  die "Mutable tag override remains"
+
+mv -f -- "$temp" "$KUSTOMIZATION_FILE"
+
+printf 'Successfully pinned %s@%s\n' "$IMAGE_NAME" "$INPUT_DIGEST"
