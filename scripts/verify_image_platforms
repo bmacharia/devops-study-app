@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    echo "Usage: $0 <image-reference>" >&2
+    exit 1
+fi
+
+IMAGE_REFERENCE="$1"
+
+echo "Verifying image: $IMAGE_REFERENCE"
+
+if ! docker buildx imagetools inspect "$IMAGE_REFERENCE" --raw |
+    jq -e '
+        any((.manifests // [])[];
+            .platform.os == "linux" and
+            .platform.architecture == "amd64")
+        and
+        any((.manifests // [])[];
+            .platform.os == "linux" and
+            .platform.architecture == "arm64")
+    '; then
+    echo "ERROR: Unable to verify required platforms." >&2
+    exit 1
+fi
+
+echo "Required platforms verified: linux/amd64, linux/arm64"
