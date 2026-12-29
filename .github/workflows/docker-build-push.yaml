@@ -404,19 +404,37 @@ jobs:
 
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-  trigger_gitops:
-    name: Trigger GitOps promotion
+  validate_gitops_handoff:
+    name: Validate GitOps digest handoff
     needs: [prepare, promote]
-    if: ${{ needs.prepare.outputs.is_release == 'true' && vars.ENABLE_GITOPS_PROMOTION == 'true' }}
+    if: ${{ needs.prepare.outputs.is_release == 'false' }}
 
     permissions:
-      contents: write
+      contents: read
 
     uses: ./.github/workflows/update-gitops.yaml
 
     with:
       tag: ${{ needs.prepare.outputs.tag }}
       image: ${{ needs.prepare.outputs.image }}
+      digest: ${{ needs.promote.outputs.digest }}
+      dry_run: true
+
+  trigger_gitops:
+    name: Trigger GitOps promotion
+    needs: [prepare, promote]
+    if: ${{ needs.prepare.outputs.is_release == 'true' && vars.ENABLE_GITOPS_PROMOTION == 'true' }}
+
+    permissions:
+      contents: read
+
+    uses: ./.github/workflows/update-gitops.yaml
+
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      image: ${{ needs.prepare.outputs.image }}
+      digest: ${{ needs.promote.outputs.digest }}
+      dry_run: false
 
     secrets:
       GITOPS_DEPLOY_KEY: ${{ secrets.GITOPS_DEPLOY_KEY }}

@@ -6,32 +6,110 @@ on:
       tag:
         required: true
         type: string
-        description: "The tag name of the release"
       image:
         required: true
         type: string
-        description: "The image being updated"
+      digest:
+        required: true
+        type: string
+      dry_run:
+        required: false
+        type: boolean
+        default: true
     secrets:
       GITOPS_DEPLOY_KEY:
-        required: true
-        description: "Deploy key for GitOps repository"
+        required: false
       DEVOPS_STUDY_APP:
-        required: true
-        description: "PAT GitOps repository"
+        required: false
 
 jobs:
   update-gitops:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
     permissions:
-      contents: write
+      contents: read
 
     steps:
-      - name: Checkout Actions Repo
+      - name: Validate promotion inputs
+        env:
+          IMAGE: ${{ inputs.image }}
+          TAG: ${{ inputs.tag }}
+          DIGEST: ${{ inputs.digest }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+
+          case "$IMAGE:$TAG" in
+            ghcr.io/bmacharia/study-app-api:backend-v*|\
+            ghcr.io/bmacharia/study-app-api:lab004-backend-*|\
+            ghcr.io/bmacharia/study-app-web:frontend-v*|\
+            ghcr.io/bmacharia/study-app-web:lab004-frontend-*)
+              ;;
+            *)
+              echo "ERROR: Unexpected image or tag" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ "$DRY_RUN" == "false" && "$TAG" == lab004-* ]]; then
+            echo "ERROR: Lab tags cannot deploy" >&2
+            exit 1
+          fi
+
+      - name: Checkout application repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: actions-repo
+          persist-credentials: false
 
-      - name: Checkout GitOps repository
+      - name: Install checksum-verified yq
+        run: |
+          set -euo pipefail
+
+          download=$(mktemp)
+          trap 'rm -f "$download"' EXIT
+
+          curl -fsSL \
+            https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64 \
+            -o "$download"
+
+          printf '%s  %s\n' \
+            '8e34fc298390875de416e6a4afcb8cabeceb25d9aa8506c1a2f9353cf702ea5f' \
+            "$download" |
+            sha256sum --check -
+
+          tool_dir="$RUNNER_TEMP/gitops-bin"
+          mkdir -p "$tool_dir"
+          install -m 0755 "$download" "$tool_dir/yq"
+
+          echo "$tool_dir" >> "$GITHUB_PATH"
+          "$tool_dir/yq" --version
+
+      - name: Checkout GitOps repository read-only
+        if: ${{ inputs.dry_run }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: bmacharia/devops-study-app-gitops
+          ref: main
+          path: devops-study-app-gitops
+          persist-credentials: false
+
+      - name: Require promotion credentials
+        if: ${{ !inputs.dry_run }}
+        env:
+          DEPLOY_KEY: ${{ secrets.GITOPS_DEPLOY_KEY }}
+          GITOPS_PAT: ${{ secrets.DEVOPS_STUDY_APP }}
+        run: |
+          set -euo pipefail
+          test -n "$DEPLOY_KEY"
+          test -n "$GITOPS_PAT"
+
+      - name: Checkout GitOps repository for promotion
+        if: ${{ !inputs.dry_run }}
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: bmacharia/devops-study-app-gitops
@@ -39,52 +117,105 @@ jobs:
           path: devops-study-app-gitops
           ssh-key: ${{ secrets.GITOPS_DEPLOY_KEY }}
 
-      - name: Install yq v4.54.1
+      - name: Update and validate both environments
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
         run: |
-          curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64 -o /tmp/yq_linux_amd64
-          sudo install -m 0755 /tmp/yq_linux_amd64 /usr/local/bin/yq
-          yq --version
+          set -euo pipefail
 
-      - name: Update Image Tags Dev
+          root="./devops-study-app-gitops"
+          script="./actions-repo/scripts/update_kustomize_digest"
+
+          for environment in dev prod
+          do
+            target="$root/apps/$environment"
+            rendered="$RUNNER_TEMP/gitops-$environment.yaml"
+
+            "$script" "$DIGEST" \
+              "$target/kustomization.yaml" "$IMAGE"
+
+            kubectl kustomize "$target" > "$rendered"
+
+            images=$(yq eval -r '
+              select(.kind == "Deployment") |
+              .spec.template.spec.containers[].image
+            ' "$rendered")
+
+            matches=0
+
+            while IFS= read -r reference
+            do
+              case "$reference" in
+                "$IMAGE"|"$IMAGE":*|"$IMAGE"@*)
+                  test "$reference" = "$IMAGE@$DIGEST"
+                  matches=$((matches + 1))
+                  ;;
+              esac
+            done <<< "$images"
+
+            test "$matches" -gt 0
+
+            echo "Verified $environment: $IMAGE@$DIGEST"
+          done
+
+          git -C "$root" diff --check
+
+          git -C "$root" diff -- \
+            apps/dev/kustomization.yaml \
+            apps/prod/kustomization.yaml
+
+      - name: Confirm dry-run completion
+        if: ${{ inputs.dry_run }}
+        run: echo "Dry run complete. No GitOps changes published."
+
+      - name: Isolate development update
+        if: ${{ !inputs.dry_run }}
         run: |
-          # Define the target kustomization file
-          KUSTOMIZATION_FILE="./devops-study-app-gitops/apps/dev/kustomization.yaml"
-          SCRIPT_PATH="./actions-repo/scripts/update_kustomize_tag"
+          git -C devops-study-app-gitops restore -- \
+            apps/prod/kustomization.yaml
 
-          # Call the script with the input tag, kustomization file path, and image name
-          echo "Calling update script with tag: ${{ inputs.tag }}, file: $KUSTOMIZATION_FILE, image: ${{ inputs.image }}"
-          "$SCRIPT_PATH" "${{ inputs.tag }}" "$KUSTOMIZATION_FILE" "${{ inputs.image }}"
-
-      - uses: EndBug/add-and-commit@a94899bca583c204427a224a7af87c02f9b325d5 # v9
+      - name: Commit development digest
+        if: ${{ !inputs.dry_run }}
+        uses: EndBug/add-and-commit@a94899bca583c204427a224a7af87c02f9b325d5 # v9
         with:
           author_name: GitOps Bot
           author_email: mail@example.com
           cwd: ./devops-study-app-gitops
-          message: Update ${{ inputs.image }} deployment with tag "${{ inputs.tag }}"
+          add: apps/dev/kustomization.yaml
+          message: "Update dev ${{ inputs.image }} to ${{ inputs.tag }} (${{ inputs.digest }})"
 
-      - name: Update Image Tags Prod
+      - name: Prepare production digest
+        if: ${{ !inputs.dry_run }}
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
         run: |
-          # Define the target kustomization file
-          KUSTOMIZATION_FILE="./devops-study-app-gitops/apps/prod/kustomization.yaml"
-          SCRIPT_PATH="./actions-repo/scripts/update_kustomize_tag"
+          set -euo pipefail
 
-          # Call the script with the input tag, kustomization file path, and image name
-          echo "Calling update script with tag: ${{ inputs.tag }}, file: $KUSTOMIZATION_FILE, image: ${{ inputs.image }}"
-          "$SCRIPT_PATH" "${{ inputs.tag }}" "$KUSTOMIZATION_FILE" "${{ inputs.image }}"
+          ./actions-repo/scripts/update_kustomize_digest \
+            "$DIGEST" \
+            "./devops-study-app-gitops/apps/prod/kustomization.yaml" \
+            "$IMAGE"
 
-      - name: Create Pull Request
+      - name: Create production pull request
+        if: ${{ !inputs.dry_run }}
         uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6
         with:
-          token: ${{ secrets.DEVOPS_STUDY_APP }} # Requires a PAT with repo scope for study-app-gitops
+          token: ${{ secrets.DEVOPS_STUDY_APP }}
           path: ./devops-study-app-gitops
-          commit-message: Update dev deployments to tag ${{ inputs.tag }}
+          base: main
+          add-paths: apps/prod/kustomization.yaml
+          commit-message: "Update prod ${{ inputs.image }} to ${{ inputs.tag }} (${{ inputs.digest }})"
           committer: GitOps Bot <gitops-bot@github.com>
           author: GitOps Bot <gitops-bot@github.com>
           branch: gitops/update-tag-${{ inputs.image }}
           delete-branch: true
-          title: "Update prod image tag to ${{ inputs.tag }}"
+          title: "Promote production image to ${{ inputs.tag }}"
           body: |
-            Update image tag in the dev environment kustomization for ${{ inputs.image }}.
+            Image: ${{ inputs.image }}
+            Release: ${{ inputs.tag }}
+            Verified digest: ${{ inputs.digest }}
           labels: |
             automated pr
             gitops
